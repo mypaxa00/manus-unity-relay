@@ -1,11 +1,11 @@
-# Installing the Manus Unity CLI Relay
+﻿# Installing the Manus Unity CLI Relay
 
 ## 1. Add the package
 
 Open `Packages/manifest.json` in your project and add one line inside `"dependencies"`:
 
 ```json
-"com.mypaxa00.manus-unity-relay": "https://github.com/<owner>/manus-unity-relay.git?path=/packages/com.mypaxa00.manus-unity-relay#v1.0.0"
+"com.mypaxa00.manus-unity-relay": "https://github.com/mypaxa00/manus-unity-relay.git?path=/packages/com.mypaxa00.manus-unity-relay#v1.0.0"
 ```
 
 Equivalent through the UI: **Window > Package Manager > + > Add package from git URL...**
