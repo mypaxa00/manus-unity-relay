@@ -1,4 +1,4 @@
-﻿# Manus Unity CLI Relay
+# Manus Unity CLI Relay
 
 A Unity package plus companion agent skill that let a sandboxed coding agent (Manus) drive
 Unity CLI commands, Editors and licensing **as the logged-in user, in their own session**.
@@ -16,16 +16,16 @@ a file queue. You get the menus to start, stop and inspect it.
 Add the package to `Packages/manifest.json` of any Unity project (Unity 2021.3 or newer):
 
 ```json
-"com.mypaxa00.manus-unity-relay": "https://github.com/mypaxa00/manus-unity-relay.git?path=/packages/com.mypaxa00.manus-unity-relay#v1.0.0"
+"com.mypaxa00.manus-unity-relay": "https://github.com/mypaxa00/manus-unity-relay.git?path=/packages/com.mypaxa00.manus-unity-relay#v1.0.1"
 ```
 
 Or through the Package Manager UI: **+ > Add package from git URL...** and paste
 
 ```text
-https://github.com/mypaxa00/manus-unity-relay.git?path=/packages/com.mypaxa00.manus-unity-relay#v1.0.0
+https://github.com/mypaxa00/manus-unity-relay.git?path=/packages/com.mypaxa00.manus-unity-relay#v1.0.1
 ```
 
-Pin the `#v1.0.0` tag so every teammate gets the same version; drop the tag to track `main`.
+Pin the `#v1.0.1` tag so every teammate gets the same version; drop the tag to track `main`.
 
 ### From a local copy
 
@@ -113,7 +113,7 @@ agent's skill directory if you use one.
 
 ## Versioning
 
-Releases are Git tags (`v1.0.0`, `v1.1.0`, ...) that point at a commit where the package
+Releases are Git tags (`v1.0.1`, `v1.1.0`, ...) that point at a commit where the package
 `version` field in `packages/com.mypaxa00.manus-unity-relay/package.json` matches the tag.
 Bump the package version and add a tag for every release.
 
