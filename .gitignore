@@ -14,9 +14,7 @@
 *.unityproj
 .vs/
 
-# Unity meta files are only needed for assets inside a project, not for packages
-packages/**/*.meta
-!packages/**/Editor/**/*.meta
+# Package meta files are REQUIRED: without them Unity ignores every asset in PackageCache
 
 # Relay runtime output (never commit queues, logs or heartbeats)
 .manus-relay/queue/

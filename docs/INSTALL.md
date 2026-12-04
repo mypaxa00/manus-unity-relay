@@ -5,7 +5,7 @@
 Open `Packages/manifest.json` in your project and add one line inside `"dependencies"`:
 
 ```json
-"com.mypaxa00.manus-unity-relay": "https://github.com/mypaxa00/manus-unity-relay.git?path=/packages/com.mypaxa00.manus-unity-relay#v1.0.1"
+"com.mypaxa00.manus-unity-relay": "https://github.com/mypaxa00/manus-unity-relay.git?path=/packages/com.mypaxa00.manus-unity-relay#v1.0.2"
 ```
 
 Equivalent through the UI: **Window > Package Manager > + > Add package from git URL...**
@@ -13,7 +13,7 @@ Equivalent through the UI: **Window > Package Manager > + > Add package from git
 Notes:
 
 - The `?path=` part is required: the package lives in a subfolder of the repository.
-- `#v1.0.1` is a Git tag. Pin it for stable installs, or use `#main` to track the latest commit.
+- `#v1.0.2` is a Git tag. Pin it for stable installs, or use `#main` to track the latest commit.
 - Private repository? Add the URL with credentials or configure a Git credential helper for
   your account; Unity uses your system Git.
 - Offline or air-gapped? Clone the repository next to the project and use

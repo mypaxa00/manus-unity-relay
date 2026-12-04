@@ -33,22 +33,36 @@ namespace Manus.UnityRelay.Editor
             get
             {
                 if (cachedVersion != null) return cachedVersion;
-                cachedVersion = "0.0.0";
+                string version = null;
                 try
                 {
-                    TextAsset manifest = AssetDatabase.LoadAssetAtPath<TextAsset>(
-                        "Packages/" + PackageName + "/package.json");
-                    if (manifest != null)
+                    // Disk first: during the very first import the package's assets are
+                    // not yet in the AssetDatabase, but the files are already on disk.
+                    string manifestPath = Path.GetFullPath(Path.Combine("Packages", PackageName, "package.json"));
+                    if (File.Exists(manifestPath))
                     {
-                        Match match = Regex.Match(manifest.text, "\"version\"\\s*:\\s*\"([^\"]+)\"");
-                        if (match.Success) cachedVersion = match.Groups[1].Value;
+                        Match fileMatch = Regex.Match(File.ReadAllText(manifestPath), "\"version\"\\s*:\\s*\"([^\"]+)\"");
+                        if (fileMatch.Success) version = fileMatch.Groups[1].Value;
+                    }
+
+                    if (version == null)
+                    {
+                        TextAsset manifest = AssetDatabase.LoadAssetAtPath<TextAsset>(
+                            "Packages/" + PackageName + "/package.json");
+                        if (manifest != null)
+                        {
+                            Match match = Regex.Match(manifest.text, "\"version\"\\s*:\\s*\"([^\"]+)\"");
+                            if (match.Success) version = match.Groups[1].Value;
+                        }
                     }
                 }
                 catch (Exception e)
                 {
                     Debug.LogWarning("[Manus Unity CLI Relay] Could not read the package version: " + e.Message);
                 }
-                return cachedVersion;
+                // Only cache a real version, so a failed first read is retried on the next reload.
+                if (version != null) cachedVersion = version;
+                return version ?? "0.0.0";
             }
         }
 
