@@ -36,7 +36,7 @@ param(
     [Parameter(ParameterSetName = 'Uninstall')]
     [switch]$Uninstall,
 
-    [string]$PackageRef = 'v1.0.1'
+    [string]$PackageRef = 'v1.0.2'
 )
 
 $ErrorActionPreference = 'Stop'

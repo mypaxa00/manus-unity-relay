@@ -41,7 +41,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill>/scripts/relay-setup
 The script adds `com.mypaxa00.manus-unity-relay` with the Git URL
 
 ```text
-https://github.com/mypaxa00/manus-unity-relay.git?path=/packages/com.mypaxa00.manus-unity-relay#v1.0.1
+https://github.com/mypaxa00/manus-unity-relay.git?path=/packages/com.mypaxa00.manus-unity-relay#v1.0.2
 ```
 
 If the relay is reachable it adds the package through the running Editor

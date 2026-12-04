@@ -2,7 +2,7 @@
 
 Repository: `https://github.com/mypaxa00/manus-unity-relay`
 Package path: `packages/com.mypaxa00.manus-unity-relay`
-Current tag: `v1.0.1`
+Current tag: `v1.0.2`
 
 ## What it creates
 
@@ -65,7 +65,7 @@ These need a batch-mode Editor (no other Editor open for that project).
 | `unity status` exits 12 | No Editor open for the project | Open it, or use `unity run` |
 | `unity run` reports another instance has the project open | `run` spawns a new batch Editor | Use `unity command ...` against the open Editor |
 | Heartbeat fresh, requests time out | Relay wedged (long job, sleep) | Ask the user to restart it |
-| Git URL install fails | Tag or path wrong, or private repo without credentials | Verify `<repo>#v1.0.1` and `?path=/packages/com.mypaxa00.manus-unity-relay` |
+| Git URL install fails | Tag or path wrong, or private repo without credentials | Verify `<repo>#v1.0.2` and `?path=/packages/com.mypaxa00.manus-unity-relay` |
 
 ## Agent-side wrapper
 
