@@ -1,6 +1,6 @@
 {
   "name": "com.mypaxa00.manus-unity-relay",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "displayName": "Manus Unity CLI Relay",
   "description": "Provisions the Manus Unity Relay inside the project (.manus-relay) and adds Tools > Manus Unity CLI Relay menu items to start, stop and inspect it. The relay runs Unity CLI commands as the logged-in user, in their own session, so licensing, installed Editors and a running Editor are reachable from a sandboxed coding agent.",
   "unity": "2021.3",
