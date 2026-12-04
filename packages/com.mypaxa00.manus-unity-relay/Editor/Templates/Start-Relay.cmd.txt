@@ -1,0 +1,14 @@
+@echo off
+setlocal
+title Manus Unity Relay
+cd /d "%~dp0"
+set "PS=powershell.exe"
+pwsh.exe -NoProfile -Command "exit 0" >nul 2>&1
+if not errorlevel 1 set "PS=pwsh.exe"
+"%PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0UnityRelay.ps1" %*
+if errorlevel 1 (
+  echo.
+  echo Relay exited with an error. See logs\relay.log
+  pause
+)
+endlocal

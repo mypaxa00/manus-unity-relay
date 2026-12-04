@@ -1,0 +1,228 @@
+#requires -Version 5.1
+<#
+    urc.ps1 - Unity Relay Client ("unity relay command").
+    Sends a command to UnityRelay.ps1 (running in your interactive session) and
+    prints the result. Usable from the low-integrity Manus sandbox.
+
+    Everything that is not a recognised -option is passed to the target program
+    verbatim, so Unity's own flags (--format, --version, ...) work unchanged.
+
+    Options:
+        -Timeout <s>      seconds the relay may run the command (0 = relay default)
+        -Async            return a job id immediately instead of waiting
+        -Wait <jobId>     wait for a previously started async job
+        -Elevated         launch through UAC (prompt on your desktop)
+        -Cwd <dir>        working directory for the child process
+        -Env "K=V;K2=V2"  extra environment variables
+        -RelayRoot <dir>  relay folder (default: this script's folder, or $env:UNITY_RELAY_ROOT)
+        -Json             print the raw response JSON
+        -Quiet            no client-side chatter
+        -Status           shorthand for the 'status' command
+        --                stop option parsing; everything after is the command
+
+    Examples:
+        urc.ps1 status
+        urc.ps1 unity editors --format json
+        urc.ps1 unity commands --grep build
+        urc.ps1 -Timeout 1800 unity build . --target StandaloneWindows64
+        urc.ps1 -Async unity build . --target StandaloneWindows64
+        urc.ps1 -Wait 20261204-111500-123-ab12cd
+        urc.ps1 -Elevated unity install-modules 6000.6.8f1 --module android
+        urc.ps1 editor -projectPath . -executeMethod My.EditorTask.Run -quit
+
+    Exit codes: child process exit code; 3 relay not running; 4 client timeout;
+                5 relay error / bad request.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ArgList
+)
+
+$ErrorActionPreference = 'Stop'
+
+# ------------------------------------------------------- option parsing ----
+$Timeout   = 0
+$Async     = $false
+$Elevated  = $false
+$WaitId    = ''
+$Cwd       = ''
+$EnvString = ''
+$RelayRoot = ''
+$Json      = $false
+$Quiet     = $false
+$StatusCmd = $false
+
+$Command = New-Object System.Collections.Generic.List[string]
+$noMoreOptions = $false
+
+for ($i = 0; $i -lt $ArgList.Count; $i++) {
+    $a = $ArgList[$i]
+    if ($noMoreOptions) { $Command.Add($a); continue }
+    if ($a -eq '--') { $noMoreOptions = $true; continue }
+
+    if ($a -match '^-(timeout|t)$')      { $i++; $Timeout = [int]$ArgList[$i]; continue }
+    if ($a -match '^-(async)$')          { $Async = $true; continue }
+    if ($a -match '^-(elevated)$')       { $Elevated = $true; continue }
+    if ($a -match '^-(wait)$')           { $i++; $WaitId = $ArgList[$i]; continue }
+    if ($a -match '^-(cwd)$')            { $i++; $Cwd = $ArgList[$i]; continue }
+    if ($a -match '^-(env)$')            { $i++; $EnvString = $ArgList[$i]; continue }
+    if ($a -match '^-(relayroot)$')      { $i++; $RelayRoot = $ArgList[$i]; continue }
+    if ($a -match '^-(json)$')           { $Json = $true; continue }
+    if ($a -match '^-(quiet)$')          { $Quiet = $true; continue }
+    if ($a -match '^-(status)$')         { $StatusCmd = $true; continue }
+
+    # Anything else (including unknown -flags) belongs to the child command.
+    $Command.Add($a)
+    # From the first command token onward everything is an argument.
+    for ($j = $i + 1; $j -lt $ArgList.Count; $j++) { $Command.Add($ArgList[$j]) }
+    break
+}
+
+if (-not $RelayRoot) {
+    $RelayRoot = if ($env:UNITY_RELAY_ROOT) { $env:UNITY_RELAY_ROOT }
+                 elseif ($PSScriptRoot) { $PSScriptRoot }
+                 else { Split-Path -Parent $PSCommandPath }
+}
+
+$QueueDir  = Join-Path $RelayRoot 'queue'
+$RespDir   = Join-Path $RelayRoot 'responses'
+$Heartbeat = Join-Path $RelayRoot 'state\relay.status.json'
+
+# ---------------------------------------------------------------- helpers --
+function Read-Json($path) {
+    $txt = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+    return ($txt | ConvertFrom-Json)
+}
+
+function Write-RequestFile($path, $obj) {
+    $json = $obj | ConvertTo-Json -Depth 10
+    $tmp = "$path.tmp"
+    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $path -Force
+}
+
+function Test-RelayAlive {
+    if (-not (Test-Path -LiteralPath $Heartbeat)) { return $false }
+    try {
+        $hb = Read-Json $Heartbeat
+        $age = ((Get-Date) - [datetime]::Parse($hb.updatedAt)).TotalSeconds
+        return ($age -lt 15)
+    }
+    catch { return $false }
+}
+
+function Fail([string]$msg, [int]$code) {
+    [Console]::Error.WriteLine($msg)
+    exit $code
+}
+
+function Wait-ForResponse([string]$id, [int]$maxSeconds, [switch]$ReturnOnRunning) {
+    $path = Join-Path $RespDir "$id.json"
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastNotice = 0
+    $deadSince = $null
+    while ($true) {
+        if (Test-Path -LiteralPath $path) {
+            try {
+                $resp = Read-Json $path
+                if ($resp.state -ne 'running' -or $ReturnOnRunning) { return $resp }
+            }
+            catch { }
+        }
+        # Fail fast if the relay window was closed while we were waiting.
+        if (Test-RelayAlive) { $deadSince = $null }
+        elseif (-not $deadSince) { $deadSince = Get-Date }
+        elseif (((Get-Date) - $deadSince).TotalSeconds -gt 20) {
+            return [pscustomobject]@{ state = 'relay-gone'; id = $id; ok = $false; exitCode = $null
+                error = 'The relay stopped (heartbeat is stale). Restart it with Start-Relay.cmd.'
+                stdout = ''; stderr = '' }
+        }
+        if ($maxSeconds -gt 0 -and $sw.Elapsed.TotalSeconds -gt $maxSeconds) {
+            return [pscustomobject]@{ state = 'client-timeout'; id = $id; ok = $false; exitCode = $null
+                error = "Client gave up after ${maxSeconds}s; the relay may still be running it."
+                stdout = ''; stderr = '' }
+        }
+        if (-not $Quiet -and $sw.Elapsed.TotalSeconds -ge ($lastNotice + 15)) {
+            $lastNotice = [int]$sw.Elapsed.TotalSeconds
+            [Console]::Error.WriteLine("[relay] still running ($lastNotice s)...")
+        }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+function Print-Response($resp) {
+    if ($Json) { $resp | ConvertTo-Json -Depth 10; return }
+    if ($resp.stdout) { Write-Output $resp.stdout.TrimEnd() }
+    if ($resp.stderr) { [Console]::Error.Write($resp.stderr) }
+    if ($resp.state -eq 'running') {
+        Write-Output "[relay] job $($resp.id) started asynchronously (pid $($resp.pid))."
+        Write-Output "[relay] collect it with: urc.ps1 -Wait $($resp.id)"
+        Write-Output "[relay] live log: $($resp.logPath)"
+        return
+    }
+    if ($resp.error) { [Console]::Error.WriteLine("[relay] error: $($resp.error)") }
+}
+
+# ------------------------------------------------------------ wait mode ----
+if ($WaitId) {
+    if (-not (Test-RelayAlive)) { Fail "Relay is not running (stale heartbeat: $Heartbeat).`nStart it with: $RelayRoot\Start-Relay.cmd" 3 }
+    $resp = Wait-ForResponse -id $WaitId -maxSeconds $Timeout
+    Print-Response $resp
+    if ($null -ne $resp.exitCode) { exit [int]$resp.exitCode }
+    exit 5
+}
+
+# ----------------------------------------------------------- build request -
+if ($StatusCmd -and $Command.Count -eq 0) { $Command.Add('status') }
+if ($Command.Count -eq 0) { Fail 'Nothing to run. Example: urc.ps1 unity editors --format json' 5 }
+
+if (-not (Test-RelayAlive)) {
+    Fail "Relay is not running (stale heartbeat: $Heartbeat).`nStart it once from your desktop session: $RelayRoot\Start-Relay.cmd" 3
+}
+
+$target  = $Command[0]
+$argList = @()
+if ($Command.Count -gt 1) { $argList = @($Command[1..($Command.Count - 1)]) }
+
+$envObj = @{}
+if ($EnvString) {
+    foreach ($pair in $EnvString.Split(';')) {
+        if (-not $pair.Trim()) { continue }
+        $kv = $pair.Split('=', 2)
+        if ($kv.Count -eq 2) { $envObj[$kv[0].Trim()] = $kv[1] }
+    }
+}
+
+$id = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'), ([guid]::NewGuid().ToString('N').Substring(0, 6))
+$workDir = if ($Cwd) { $Cwd } else { (Get-Location).Path }
+
+# 'status' / 'ping' are relay protocol commands, not executables.
+$kind = 'exec'
+if ($target -ieq 'status' -and $argList.Count -eq 0) { $kind = 'status' }
+elseif ($target -ieq 'ping' -and $argList.Count -eq 0) { $kind = 'ping' }
+
+$request = [ordered]@{
+    id         = $id
+    kind       = $kind
+    target     = $target
+    args       = $argList
+    cwd        = $workDir
+    timeoutSec = $Timeout
+    elevated   = $Elevated
+    async      = $Async
+    env        = $envObj
+    client     = [ordered]@{ user = $env:USERNAME; pid = $PID; host = $env:COMPUTERNAME; at = (Get-Date).ToString('o') }
+}
+
+if (-not $Quiet) { [Console]::Error.WriteLine("[relay] $target $($argList -join ' ')") }
+Write-RequestFile -Path (Join-Path $QueueDir "$id.json") -obj $request
+
+$grace = if ($Timeout -gt 0) { $Timeout + 30 } else { 0 }
+$resp = Wait-ForResponse -id $id -maxSeconds $grace -ReturnOnRunning:$Async
+Print-Response $resp
+
+if ($resp.state -eq 'client-timeout') { exit 4 }
+if ($resp.state -eq 'running') { exit 0 }
+if ($null -ne $resp.exitCode) { exit [int]$resp.exitCode }
+if ($resp.ok) { exit 0 } else { exit 5 }

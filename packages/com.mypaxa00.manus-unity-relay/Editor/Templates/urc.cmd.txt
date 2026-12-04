@@ -1,0 +1,7 @@
+@echo off
+setlocal
+set "PS=powershell.exe"
+pwsh.exe -NoProfile -Command "exit 0" >nul 2>&1
+if not errorlevel 1 set "PS=pwsh.exe"
+"%PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0urc.ps1" %*
+exit /b %ERRORLEVEL%

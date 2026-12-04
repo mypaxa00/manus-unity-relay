@@ -1,0 +1,8 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+if not exist "state" mkdir "state"
+echo stop > "state\relay.stop"
+echo Stop requested - the relay window closes within a second.
+timeout /t 2 >nul
+endlocal

@@ -1,0 +1,35 @@
+# Unity generated
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Bb]uild/
+[Bb]uilds/
+[Ll]ogs/
+[Uu]ser[Ss]ettings/
+*.csproj
+*.sln
+*.user
+*.pidb
+*.booproj
+*.unityproj
+.vs/
+
+# Unity meta files are only needed for assets inside a project, not for packages
+packages/**/*.meta
+!packages/**/Editor/**/*.meta
+
+# Relay runtime output (never commit queues, logs or heartbeats)
+.manus-relay/queue/
+.manus-relay/responses/
+.manus-relay/logs/
+.manus-relay/state/
+.manus-relay/archive/
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.bak
+*.bak-manus*

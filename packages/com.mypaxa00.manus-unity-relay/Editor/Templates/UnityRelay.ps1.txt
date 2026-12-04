@@ -1,0 +1,695 @@
+#requires -Version 5.1
+<#
+    UnityRelay.ps1 - request/response relay so the sandboxed Manus agent can run
+    Unity CLI / Unity Editor commands with YOUR user account and session.
+
+    Run this from YOUR own Windows session (double-click Start-Relay.cmd).
+    It polls a file queue, executes whitelisted commands, and writes the
+    result back as JSON.
+
+    Queue layout (all inside the relay root):
+        queue\        requests written by the client  (urc.ps1)
+        responses\    results written by this relay
+        logs\         per-job raw output
+        state\        heartbeat, stop flag, elevated wrappers
+        archive\      processed requests (debug trail)
+#>
+[CmdletBinding()]
+param(
+    [string]$ConfigPath = '',
+    [int]$PollMs = 0,
+    [string]$InstanceName = 'ManusUnityRelay',
+    [switch]$NoIntegrityFix
+)
+
+$ErrorActionPreference = 'Stop'
+
+# ---------------------------------------------------------------- paths ----
+# $PSScriptRoot is empty while param defaults are evaluated, so resolve here.
+$Root = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $PSCommandPath }
+if (-not $ConfigPath) { $ConfigPath = Join-Path $Root 'relay.config.json' }
+$QueueDir  = Join-Path $Root 'queue'
+$RespDir   = Join-Path $Root 'responses'
+$LogDir    = Join-Path $Root 'logs'
+$StateDir  = Join-Path $Root 'state'
+$ArchiveDir = Join-Path $Root 'archive'
+$Heartbeat = Join-Path $StateDir 'relay.status.json'
+$StopFile  = Join-Path $StateDir 'relay.stop'
+
+foreach ($d in @($QueueDir, $RespDir, $LogDir, $StateDir, $ArchiveDir)) {
+    if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+}
+
+# --------------------------------------------------------------- config ----
+$Config = @{}
+if (Test-Path -LiteralPath $ConfigPath) {
+    $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+}
+else {
+    Write-Warning "Config not found: $ConfigPath  (running with defaults)"
+}
+
+if (-not $PollMs) { $PollMs = if ($Config.pollMs) { [int]$Config.pollMs } else { 250 } }
+$DefaultTimeout = if ($Config.defaultTimeoutSec) { [int]$Config.defaultTimeoutSec } else { 300 }
+$MaxChars       = if ($Config.maxResponseChars) { [int]$Config.maxResponseChars } else { 400000 }
+$AllowElevated  = if ($null -ne $Config.allowElevated) { [bool]$Config.allowElevated } else { $true }
+
+# ---------------------------------------------------------------- utils ----
+$script:LogFile = Join-Path $LogDir 'relay.log'
+$script:LastBeat = [datetime]::MinValue
+
+function Write-Log {
+    param([string]$Message, [string]$Level = 'INFO')
+    $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'), $Level, $Message
+    try { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 } catch { }
+    $color = switch ($Level) { 'ERROR' { 'Red' } 'WARN' { 'Yellow' } 'OK' { 'Green' } default { 'Gray' } }
+    Write-Host $line -ForegroundColor $color
+}
+
+function Read-JsonFile {
+    param([string]$Path, [int]$Retries = 20)
+    for ($i = 0; $i -lt $Retries; $i++) {
+        try {
+            $txt = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+            if ($txt.Trim()) { return ($txt | ConvertFrom-Json) }
+        }
+        catch { }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Could not read/parse JSON: $Path"
+}
+
+function Write-JsonFile {
+    param([string]$Path, $Object)
+    $json = $Object | ConvertTo-Json -Depth 12
+    $tmp = "$Path.tmp"
+    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Update-Heartbeat {
+    param([string]$Phase = 'idle', [string]$CurrentId = '')
+    if (((Get-Date) - $script:LastBeat).TotalMilliseconds -lt 1000) { return }
+    $script:LastBeat = Get-Date
+    $obj = [ordered]@{
+        pid         = $PID
+        phase       = $Phase
+        currentId   = $CurrentId
+        startedAt   = $script:StartedAt.ToString('o')
+        updatedAt   = (Get-Date).ToString('o')
+        user        = "$env:USERDOMAIN\$env:USERNAME"
+        sessionId   = (Get-Process -Id $PID).SessionId
+        computer    = [Environment]::MachineName
+        aliases     = $script:Aliases
+        activeJobs  = @($script:ActiveJobs.Keys)
+    }
+    try { Write-JsonFile -Path $Heartbeat -Object $obj } catch { }
+}
+
+function Set-LowIntegrity {
+    param([string]$Dir)
+    try {
+        # Lets the low-integrity Manus sandbox write requests / read responses.
+        & icacls.exe $Dir /setintegritylevel '(OI)(CI)L' 2>&1 | Out-Null
+    }
+    catch { Write-Log "Could not set integrity level on ${Dir}: $($_.Exception.Message)" 'WARN' }
+}
+
+function ConvertTo-ArgString {
+    param([string[]]$Arguments)
+    $parts = foreach ($a in $Arguments) {
+        if ($null -eq $a) { '""'; continue }
+        if ($a -eq '') { '""'; continue }
+        if ($a -notmatch '[\s"]') { $a; continue }
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append('"')
+        $bs = 0
+        foreach ($ch in $a.ToCharArray()) {
+            if ($ch -eq '\') { $bs++; [void]$sb.Append($ch) }
+            elseif ($ch -eq '"') { [void]$sb.Append('\', (2 * $bs + 1)); [void]$sb.Append('"'); $bs = 0 }
+            else { $bs = 0; [void]$sb.Append($ch) }
+        }
+        [void]$sb.Append('\', (2 * $bs))
+        [void]$sb.Append('"')
+        $sb.ToString()
+    }
+    return ($parts -join ' ')
+}
+
+function Read-TextAuto {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    $bytes = $null
+    for ($i = 0; $i -lt 30; $i++) {
+        try {
+            $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                $ms = New-Object System.IO.MemoryStream
+                $fs.CopyTo($ms)
+                $bytes = $ms.ToArray()
+            }
+            finally { $fs.Dispose() }
+            break
+        }
+        catch {
+            # The child process may still hold the redirect handle briefly.
+            Start-Sleep -Milliseconds 200
+        }
+    }
+    if (-not $bytes) { return '' }
+    if ($bytes.Length -eq 0) { return '' }
+    $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    try { return $utf8.GetString($bytes) }
+    catch {
+        $oem = [System.Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+        return $oem.GetString($bytes)
+    }
+}
+
+function Trim-Text {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    if ($Text.Length -le $MaxChars) { return $Text }
+    return $Text.Substring(0, $MaxChars) + "`n... [truncated by relay, full output in log file]"
+}
+
+# -------------------------------------------------------------- aliases ----
+# name -> executable path. Empty/auto entries are resolved at startup.
+$script:Aliases = [ordered]@{}
+$script:RawPatterns = @()
+
+function Resolve-Aliases {
+    if ($Config.aliases) {
+        foreach ($p in $Config.aliases.PSObject.Properties) {
+            $script:Aliases[$p.Name.ToLower()] = [string]$p.Value
+        }
+    }
+    # Unity CLI: fall back to PATH lookup.
+    if (-not $script:Aliases['unity']) {
+        $cmd = Get-Command unity -ErrorAction SilentlyContinue
+        if ($cmd) { $script:Aliases['unity'] = $cmd.Source }
+    }
+    # Editors: auto-discover from the uninstall registry (Hub or manual installs).
+    $found = @()
+    $keys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    foreach ($k in $keys) {
+        try {
+            Get-ItemProperty $k -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -match '^Unity (20\d\d|6000)\.' } |
+                ForEach-Object {
+                    $exe = $_.DisplayIcon
+                    if ($exe) {
+                        $exe = $exe.Trim('"').Split(',')[0]
+                        if ($exe -match '\\Editor\\Unity\.exe$') { $found += [pscustomobject]@{ Name = $_.DisplayName; Exe = $exe } }
+                    }
+                }
+        }
+        catch { }
+    }
+    foreach ($f in ($found | Sort-Object Name -Unique)) {
+        $ver = ($f.Name -replace '^Unity\s+', '')
+        $key = 'editor-' + ($ver -replace '\.', '')
+        if (-not $script:Aliases.Contains($key)) { $script:Aliases[$key] = $f.Exe }
+    }
+    if ($script:Aliases['editor']) {
+        $script:Aliases['editor-default'] = $script:Aliases['editor']
+    }
+    if ($Config.allowRawPaths) { $script:RawPatterns = @($Config.allowRawPaths) }
+}
+
+function Resolve-Target {
+    param([string]$Target)
+    if (-not $Target) { throw 'Request has no target.' }
+    $key = $Target.ToLower()
+    if ($script:Aliases.Contains($key)) {
+        $exe = $script:Aliases[$key]
+        if (-not $exe) { throw "Alias '$Target' is configured but has no path." }
+        if (-not (Test-Path -LiteralPath $exe)) { throw "Alias '$Target' points to a missing file: $exe" }
+        return (Resolve-Path -LiteralPath $exe).Path
+    }
+    if ($Target -match '^[a-zA-Z]:\\' -or $Target.StartsWith('\\')) {
+        foreach ($pat in $script:RawPatterns) {
+            if ($Target -like $pat) {
+                if (-not (Test-Path -LiteralPath $Target)) { throw "Executable not found: $Target" }
+                return (Resolve-Path -LiteralPath $Target).Path
+            }
+        }
+        throw "Raw path not allowed by relay.config.json allowRawPaths: $Target"
+    }
+    throw "Unknown target '$Target'. Known aliases: $($script:Aliases.Keys -join ', ')"
+}
+
+# ------------------------------------------------------------- responses ----
+function Write-Response {
+    param($Response)
+    $path = Join-Path $RespDir ("{0}.json" -f $Response.id)
+    Write-JsonFile -Path $path -Object $Response
+    Set-LowIntegrity -Dir $RespDir
+}
+
+function New-Response {
+    param($Request)
+    return [ordered]@{
+        id          = [string]$Request.id
+        kind        = [string]$Request.kind
+        state       = 'finished'
+        ok          = $false
+        exitCode    = $null
+        target      = [string]$Request.target
+        exe         = ''
+        args        = @($Request.args)
+        cwd         = ''
+        pid         = $null
+        startedAt   = $null
+        finishedAt  = $null
+        durationMs  = $null
+        stdout      = ''
+        stderr      = ''
+        logPath     = ''
+        elevated    = $false
+        error       = ''
+        relayUser   = "$env:USERDOMAIN\$env:USERNAME"
+    }
+}
+
+# ------------------------------------------------------------- execution ----
+function Start-SyncProcess {
+    param(
+        [string]$Exe, [string[]]$ArgList, [string]$WorkingDir,
+        [int]$TimeoutSec, [hashtable]$EnvVars, [string]$Id
+    )
+    $outFile = Join-Path $LogDir "$Id.out"
+    $errFile = Join-Path $LogDir "$Id.err"
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = ConvertTo-ArgString $ArgList
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = $true
+    $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+    if ($WorkingDir) { $psi.WorkingDirectory = $WorkingDir }
+    if ($EnvVars) { foreach ($k in $EnvVars.Keys) { $psi.EnvironmentVariables[$k] = [string]$EnvVars[$k] } }
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    $proc.StandardInput.Close()
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $timedOut = $false
+    while (-not $proc.HasExited) {
+        if ($TimeoutSec -gt 0 -and $sw.Elapsed.TotalSeconds -gt $TimeoutSec) { $timedOut = $true; break }
+        Update-Heartbeat -Phase 'running' -CurrentId $Id
+        Start-Sleep -Milliseconds 200
+    }
+    if ($timedOut) {
+        try { $proc.Kill() } catch { }
+        Start-Sleep -Milliseconds 300
+    }
+    try { [void]$proc.WaitForExit(5000) } catch { }
+    $sw.Stop()
+
+    $stdout = ''
+    $stderr = ''
+    try { $stdout = $outTask.Result } catch { }
+    try { $stderr = $errTask.Result } catch { }
+    try { [System.IO.File]::WriteAllText($outFile, $stdout, (New-Object System.Text.UTF8Encoding($false))) } catch { }
+    try { [System.IO.File]::WriteAllText($errFile, $stderr, (New-Object System.Text.UTF8Encoding($false))) } catch { }
+
+    $code = $null
+    try { if ($proc.HasExited) { $code = $proc.ExitCode } } catch { }
+    return [pscustomobject]@{
+        ExitCode = $code; Stdout = $stdout; Stderr = $stderr
+        TimedOut = $timedOut; DurationMs = [int]$sw.Elapsed.TotalMilliseconds
+        OutFile = $outFile; ErrFile = $errFile
+    }
+}
+
+function Start-ElevatedProcess {
+    param(
+        [string]$Exe, [string[]]$ArgList, [string]$WorkingDir,
+        [int]$TimeoutSec, [hashtable]$EnvVars, [string]$Id
+    )
+    $outFile  = Join-Path $LogDir "$Id.out"
+    $errFile  = Join-Path $LogDir "$Id.err"
+    $exitFile = Join-Path $LogDir "$Id.exit"
+    $wrapper  = Join-Path $StateDir "elev-$Id.cmd"
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine('@echo off')
+    if ($WorkingDir) { [void]$sb.AppendLine("cd /d `"$WorkingDir`"") }
+    if ($EnvVars) { foreach ($k in $EnvVars.Keys) { [void]$sb.AppendLine("set `"$k=$($EnvVars[$k])`"") } }
+    [void]$sb.AppendLine(('"{0}" {1} > "{2}" 2> "{3}"' -f $Exe, (ConvertTo-ArgString $ArgList), $outFile, $errFile))
+    [void]$sb.AppendLine(('echo %ERRORLEVEL% > "{0}"' -f $exitFile))
+    [System.IO.File]::WriteAllText($wrapper, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $p = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/c', ('"{0}"' -f $wrapper) -Verb RunAs -PassThru -WindowStyle Hidden
+    $timedOut = $false
+    while (-not $p.HasExited) {
+        if ($TimeoutSec -gt 0 -and $sw.Elapsed.TotalSeconds -gt $TimeoutSec) { $timedOut = $true; break }
+        Update-Heartbeat -Phase 'running(elevated)' -CurrentId $Id
+        Start-Sleep -Milliseconds 200
+    }
+    if ($timedOut) { try { $p.Kill() } catch { } }
+    $sw.Stop()
+
+    $stdout = Read-TextAuto $outFile
+    $stderr = Read-TextAuto $errFile
+    $code = $null
+    if (Test-Path -LiteralPath $exitFile) {
+        $raw = (Read-TextAuto $exitFile).Trim()
+        if ($raw -match '^-?\d+$') { $code = [int]$raw }
+    }
+    return [pscustomobject]@{
+        ExitCode = $code; Stdout = $stdout; Stderr = $stderr
+        TimedOut = $timedOut; DurationMs = [int]$sw.Elapsed.TotalMilliseconds
+        OutFile = $outFile; ErrFile = $errFile
+    }
+}
+
+# ------------------------------------------------------------ async jobs ----
+$script:ActiveJobs = @{}   # id -> @{ Process; Request; Response; OutFile; ErrFile; Started }
+
+function Start-AsyncJob {
+    param($Request, $Response, [string]$Exe, [string[]]$ArgList, [string]$WorkingDir, [hashtable]$EnvVars)
+    $id = [string]$Request.id
+    $outFile = Join-Path $LogDir "$id.out"
+    $errFile = Join-Path $LogDir "$id.err"
+    $exitFile = Join-Path $LogDir "$id.exit"
+    $wrapper = Join-Path $StateDir "async-$id.cmd"
+
+    $argString = ConvertTo-ArgString $ArgList
+
+    # A cmd wrapper captures the exit code into a file: Start-Process -PassThru
+    # does not reliably expose ExitCode for redirected background processes.
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine('@echo off')
+    if ($WorkingDir) { [void]$sb.AppendLine("cd /d `"$WorkingDir`"") }
+    if ($EnvVars) { foreach ($k in $EnvVars.Keys) { [void]$sb.AppendLine("set `"$k=$($EnvVars[$k])`"") } }
+    [void]$sb.AppendLine(('"{0}" {1} > "{2}" 2> "{3}"' -f $Exe, $argString, $outFile, $errFile))
+    [void]$sb.AppendLine(('echo %ERRORLEVEL% > "{0}"' -f $exitFile))
+    [System.IO.File]::WriteAllText($wrapper, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+
+    $p = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/c', ('"{0}"' -f $wrapper) -PassThru -NoNewWindow
+
+    $Response.state      = 'running'
+    $Response.pid        = $p.Id
+    $Response.exe        = $Exe
+    $Response.cwd        = $WorkingDir
+    $Response.startedAt  = (Get-Date).ToString('o')
+    $Response.logPath    = $outFile
+    $Response.error      = ''
+    Write-Response -Response $Response
+
+    $script:ActiveJobs[$id] = @{
+        Process  = $p
+        Request  = $Request
+        Response = $Response
+        OutFile  = $outFile
+        ErrFile  = $errFile
+        ExitFile = $exitFile
+        Started  = Get-Date
+        Timeout  = [int]$Request.timeoutSec
+    }
+    Write-Log "ASYNC started $id (pid $($p.Id)): $Exe $argString" 'OK'
+}
+
+function Update-ActiveJobs {
+    foreach ($id in @($script:ActiveJobs.Keys)) {
+        $job = $script:ActiveJobs[$id]
+        $p = $job.Process
+        $done = $false
+        try { $done = $p.HasExited } catch { $done = $true }
+        if (-not $done -and $job.Timeout -gt 0 -and ((Get-Date) - $job.Started).TotalSeconds -gt $job.Timeout) {
+            try { $p.Kill() } catch { }
+            $job.Response.error = "Timed out after $($job.Timeout)s; process killed."
+            Start-Sleep -Milliseconds 300
+            $done = $true
+        }
+        if (-not $done) { continue }
+
+        try {
+            $resp = $job.Response
+            $resp.state      = 'finished'
+            $resp.finishedAt = (Get-Date).ToString('o')
+            $resp.durationMs = [int](((Get-Date) - $job.Started).TotalMilliseconds)
+            $resp.stdout     = Trim-Text (Read-TextAuto $job.OutFile)
+            $resp.stderr     = Trim-Text (Read-TextAuto $job.ErrFile)
+            if (Test-Path -LiteralPath $job.ExitFile) {
+                $raw = (Read-TextAuto $job.ExitFile).Trim()
+                if ($raw -match '^-?\d+$') { $resp.exitCode = [int]$raw }
+            }
+            $resp.ok = ($resp.exitCode -eq 0) -and -not $resp.error
+            Write-Response -Response $resp
+            Write-Log "ASYNC finished $id (exit $($resp.exitCode))" 'OK'
+        }
+        catch {
+            Write-Log "Failed to finalize async job ${id}: $($_.Exception.Message)" 'ERROR'
+        }
+        finally {
+            $script:ActiveJobs.Remove($id)
+        }
+    }
+}
+
+# ------------------------------------------------------------- dispatch ----
+function Invoke-Exec {
+    param($Request, [string]$RequestPath)
+    $resp = New-Response -Request $Request
+    $id = [string]$Request.id
+
+    try {
+        $exe = Resolve-Target -Target ([string]$Request.target)
+        $resp.exe = $exe
+
+        $argList = @()
+        if ($Request.args) { $argList = @($Request.args | ForEach-Object { [string]$_ }) }
+
+        $cwd = [string]$Request.cwd
+        if (-not $cwd) { $cwd = (Get-Location).Path }
+        if (-not (Test-Path -LiteralPath $cwd)) { throw "Working directory not found: $cwd" }
+        $resp.cwd = $cwd
+
+        $envVars = $null
+        if ($Request.env) {
+            $envVars = @{}
+            foreach ($p in $Request.env.PSObject.Properties) { $envVars[$p.Name] = [string]$p.Value }
+        }
+
+        $timeout = [int]$Request.timeoutSec
+        if ($timeout -le 0) { $timeout = $DefaultTimeout }
+        $elevated = [bool]$Request.elevated
+        $async = [bool]$Request.async
+
+        if ($elevated -and -not $AllowElevated) { throw 'Elevated execution is disabled in relay.config.json' }
+
+        Write-Log ("EXEC {0}{1}: {2} {3}  [cwd={4}]" -f $id, $(if ($async) { ' (async)' } else { '' }), $exe, (ConvertTo-ArgString $argList), $cwd)
+
+        if ($async) {
+            if ($elevated) { throw 'Async + elevated is not supported; run elevated requests synchronously.' }
+            Start-AsyncJob -Request $Request -Response $resp -Exe $exe -ArgList $argList -WorkingDir $cwd -EnvVars $envVars
+            return
+        }
+
+        $resp.elevated   = $elevated
+        $resp.startedAt  = (Get-Date).ToString('o')
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        if ($elevated) {
+            $r = Start-ElevatedProcess -Exe $exe -ArgList $argList -WorkingDir $cwd -TimeoutSec $timeout -EnvVars $envVars -Id $id
+        }
+        else {
+            $r = Start-SyncProcess -Exe $exe -ArgList $argList -WorkingDir $cwd -TimeoutSec $timeout -EnvVars $envVars -Id $id
+        }
+        $sw.Stop()
+
+        $resp.exitCode   = $r.ExitCode
+        $resp.durationMs = $r.DurationMs
+        $resp.stdout     = Trim-Text $r.Stdout
+        $resp.stderr     = Trim-Text $r.Stderr
+        $resp.logPath    = $r.OutFile
+        if ($r.TimedOut) { $resp.error = "Timed out after ${timeout}s; process killed. Use async for long jobs." }
+        $resp.ok = ($r.ExitCode -eq 0) -and -not $r.TimedOut
+        Write-Log ("DONE {0} exit={1} in {2} ms" -f $id, $r.ExitCode, $r.DurationMs) $(if ($resp.ok) { 'OK' } else { 'WARN' })
+    }
+    catch {
+        $resp.ok = $false
+        $resp.error = $_.Exception.Message
+        Write-Log "ERROR $id : $($_.Exception.Message)" 'ERROR'
+    }
+    finally {
+        $resp.finishedAt = (Get-Date).ToString('o')
+        Write-Response -Response $resp
+    }
+}
+
+function Process-Request {
+    param([System.IO.FileInfo]$File)
+    $req = $null
+    try { $req = Read-JsonFile -Path $File.FullName }
+    catch {
+        Write-Log "Bad request file $($File.Name): $($_.Exception.Message)" 'WARN'
+        try { Move-Item -LiteralPath $File.FullName -Destination (Join-Path $ArchiveDir ($File.Name + '.bad')) -Force } catch { }
+        return
+    }
+
+    if (-not $req.id) { $req | Add-Member -NotePropertyName id -NotePropertyValue ([guid]::NewGuid().ToString('N')) -Force }
+    if (-not $req.kind) { $req | Add-Member -NotePropertyName kind -NotePropertyValue 'exec' -Force }
+
+    switch ([string]$req.kind) {
+        'ping' {
+            $resp = New-Response -Request $req
+            $resp.ok = $true
+            $resp.state = 'finished'
+            $resp.startedAt = (Get-Date).ToString('o')
+            $resp.finishedAt = $resp.startedAt
+            $resp.durationMs = 0
+            $resp.stdout = "relay alive; user=$env:USERDOMAIN\$env:USERNAME; session=$((Get-Process -Id $PID).SessionId)"
+            Write-Response -Response $resp
+        }
+        'status' {
+            $resp = New-Response -Request $req
+            $resp.ok = $true
+            $resp.startedAt = (Get-Date).ToString('o')
+            $resp.finishedAt = $resp.startedAt
+            $resp.durationMs = 0
+            $resp.stdout = (@{
+                    user       = "$env:USERDOMAIN\$env:USERNAME"
+                    session    = (Get-Process -Id $PID).SessionId
+                    computer   = [Environment]::MachineName
+                    pid        = $PID
+                    startedAt  = $script:StartedAt.ToString('o')
+                    aliases    = $script:Aliases
+                    rawPaths   = $script:RawPatterns
+                    activeJobs = @($script:ActiveJobs.Keys)
+                    queueDir   = $QueueDir
+                    respDir    = $RespDir
+                } | ConvertTo-Json -Depth 6)
+            Write-Response -Response $resp
+        }
+        'kill' {
+            $resp = New-Response -Request $req
+            $targetId = [string]$req.target
+            if ($script:ActiveJobs.ContainsKey($targetId)) {
+                try { $script:ActiveJobs[$targetId].Process.Kill(); $resp.ok = $true } catch { $resp.error = $_.Exception.Message }
+            }
+            elseif ($req.pid) {
+                try { Stop-Process -Id ([int]$req.pid) -Force -ErrorAction Stop; $resp.ok = $true }
+                catch { $resp.error = $_.Exception.Message }
+            }
+            else { $resp.error = 'kill needs target=<job id> or pid=<n>' }
+            $resp.startedAt = (Get-Date).ToString('o')
+            $resp.finishedAt = $resp.startedAt
+            $resp.durationMs = 0
+            Write-Response -Response $resp
+        }
+        'stop' {
+            Write-Log 'Stop request received - shutting down.' 'WARN'
+            New-Item -ItemType File -Path $StopFile -Force | Out-Null
+            $resp = New-Response -Request $req
+            $resp.ok = $true
+            $resp.startedAt = (Get-Date).ToString('o')
+            $resp.finishedAt = $resp.startedAt
+            Write-Response -Response $resp
+        }
+        default { Invoke-Exec -Request $req -RequestPath $File.FullName }
+    }
+
+    try { Move-Item -LiteralPath $File.FullName -Destination (Join-Path $ArchiveDir $File.Name) -Force } catch { }
+}
+
+# ------------------------------------------------------------------ main ----
+$script:StartedAt = Get-Date
+Resolve-Aliases
+
+if (-not $NoIntegrityFix) {
+    Set-LowIntegrity -Dir $QueueDir
+    Set-LowIntegrity -Dir $RespDir
+    Set-LowIntegrity -Dir $LogDir
+}
+
+# Single instance guard (lock file). Two relays polling one queue would race.
+$script:LockPath = Join-Path $StateDir 'relay.lock'
+$script:LockStream = $null
+for ($attempt = 0; $attempt -lt 4 -and -not $script:LockStream; $attempt++) {
+    try {
+        $script:LockStream = [System.IO.File]::Open($script:LockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    }
+    catch {
+        $otherPid = $null
+        try {
+            if (Test-Path -LiteralPath $Heartbeat) {
+                $hb = Get-Content -LiteralPath $Heartbeat -Raw -Encoding UTF8 | ConvertFrom-Json
+                $otherPid = [int]$hb.pid
+                $age = ((Get-Date) - [datetime]::Parse($hb.updatedAt)).TotalSeconds
+                if ($age -lt 10 -and (Get-Process -Id $otherPid -ErrorAction SilentlyContinue)) {
+                    Write-Host ("Another relay is already running (pid {0}). Exiting." -f $otherPid) -ForegroundColor Yellow
+                    exit 0
+                }
+            }
+        }
+        catch { }
+        Start-Sleep -Seconds 2
+    }
+}
+if (-not $script:LockStream) {
+    Write-Host 'Could not acquire state\relay.lock - continuing anyway, but do not start two relays.' -ForegroundColor Yellow
+}
+Remove-Item -LiteralPath $StopFile -Force -ErrorAction SilentlyContinue
+
+Write-Host ''
+Write-Host '  Manus Unity Relay' -ForegroundColor Cyan
+Write-Host '  ---------------------------------------------------------' -ForegroundColor DarkGray
+Write-Host ("  user      : {0}\{1}" -f $env:USERDOMAIN, $env:USERNAME)
+Write-Host ("  session   : {0}" -f (Get-Process -Id $PID).SessionId)
+Write-Host ("  queue     : {0}" -f $QueueDir)
+Write-Host ("  responses : {0}" -f $RespDir)
+Write-Host '  aliases   :'
+foreach ($k in $script:Aliases.Keys) { Write-Host ("    {0,-14} {1}" -f $k, $script:Aliases[$k]) }
+Write-Host '  ---------------------------------------------------------' -ForegroundColor DarkGray
+Write-Host '  Watching for requests. Close this window or run Stop-Relay.cmd to quit.' -ForegroundColor Gray
+Write-Host ''
+
+Write-Log "Relay started (pid $PID, session $((Get-Process -Id $PID).SessionId))"
+Update-Heartbeat -Phase 'idle'
+
+try {
+    while (-not (Test-Path -LiteralPath $StopFile)) {
+        try { Update-Heartbeat -Phase 'idle' } catch { }
+        try { Update-ActiveJobs } catch { Write-Log "Update-ActiveJobs failed: $($_.Exception.Message)" 'ERROR' }
+
+        $files = @()
+        try {
+            $files = @(Get-ChildItem -LiteralPath $QueueDir -Filter '*.json' -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notlike '*.tmp' } | Sort-Object LastWriteTime)
+        }
+        catch { }
+
+        foreach ($f in $files) {
+            if (Test-Path -LiteralPath $StopFile) { break }
+            try { Process-Request -File $f }
+            catch { Write-Log "Request $($f.Name) failed: $($_.Exception.Message)" 'ERROR' }
+        }
+
+        Start-Sleep -Milliseconds $PollMs
+    }
+}
+finally {
+    foreach ($id in @($script:ActiveJobs.Keys)) {
+        try { $script:ActiveJobs[$id].Process.Kill() } catch { }
+    }
+    try { Remove-Item -LiteralPath $Heartbeat -Force -ErrorAction SilentlyContinue } catch { }
+    try { if ($script:LockStream) { $script:LockStream.Dispose() } } catch { }
+    Write-Log 'Relay stopped.'
+    Write-Host 'Relay stopped.' -ForegroundColor Yellow
+}
