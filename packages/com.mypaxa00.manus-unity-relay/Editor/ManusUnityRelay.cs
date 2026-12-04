@@ -20,8 +20,37 @@ namespace Manus.UnityRelay.Editor
     public static class ManusUnityRelay
     {
         public const string PackageName = "com.mypaxa00.manus-unity-relay";
-        public const string PackageVersion = "1.0.0";
         public const string MenuRoot = "Tools/Manus Unity CLI Relay/";
+
+        static string cachedVersion;
+
+        /// <summary>
+        /// Version taken from the package's package.json so that a version bump always
+        /// triggers re-provisioning, without editing this file.
+        /// </summary>
+        public static string PackageVersion
+        {
+            get
+            {
+                if (cachedVersion != null) return cachedVersion;
+                cachedVersion = "0.0.0";
+                try
+                {
+                    TextAsset manifest = AssetDatabase.LoadAssetAtPath<TextAsset>(
+                        "Packages/" + PackageName + "/package.json");
+                    if (manifest != null)
+                    {
+                        Match match = Regex.Match(manifest.text, "\"version\"\\s*:\\s*\"([^\"]+)\"");
+                        if (match.Success) cachedVersion = match.Groups[1].Value;
+                    }
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning("[Manus Unity CLI Relay] Could not read the package version: " + e.Message);
+                }
+                return cachedVersion;
+            }
+        }
 
         const string PrefAutoStart = "ManusUnityRelay.AutoStart";
         const string PrefRoot = "ManusUnityRelay.Root";
